@@ -1,0 +1,13 @@
+{
+  "name": "team-chat",
+  "version": "1.0.0",
+  "private": true,
+  "description": "团队内部在线聊天：用户管理、话题讨论、文字/表情/图片消息",
+  "main": "server.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js"
+  }
+}

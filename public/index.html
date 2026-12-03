@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TeamChat · 内部沟通</title>
+<meta name="theme-color" content="#ffffff" />
+<script>
+  (function () {
+    try {
+      var saved = localStorage.getItem('tc_theme');
+      var theme = saved === 'dark' || saved === 'light'
+        ? saved
+        : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      document.documentElement.dataset.theme = theme;
+    } catch (e) {
+      document.documentElement.dataset.theme = 'light';
+    }
+  })();
+</script>
+<link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+
+<div id="loginView" class="login-view hidden">
+  <div class="login-card">
+    <button class="icon-btn theme-btn login-theme" title="切换主题">🌙</button>
+    <div class="login-brand">
+      <div class="logo">T</div>
+      <h1>TeamChat</h1>
+      <p>团队内部在线沟通平台</p>
+    </div>
+    <form id="loginForm" class="login-form">
+      <label>
+        <span>账号</span>
+        <input id="loginUsername" type="text" autocomplete="username" placeholder="请输入账号" required />
+      </label>
+      <label>
+        <span>密码</span>
+        <input id="loginPassword" type="password" autocomplete="current-password" placeholder="请输入密码" required />
+      </label>
+      <button type="submit" id="loginSubmit">登 录</button>
+      <p id="loginError" class="form-error hidden"></p>
+    </form>
+    <p class="login-hint">默认管理员：admin / admin123（登录后请及时修改密码）</p>
+  </div>
+</div>
+
+<div id="appView" class="app hidden">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo small">T</div>
+      <div>
+        <strong>TeamChat</strong>
+        <span>内部沟通</span>
+      </div>
+    </div>
+
+    <div class="user-card">
+      <div id="myAvatar" class="avatar" title="点击更换头像">?</div>
+      <input id="avatarInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden />
+      <div class="user-meta">
+        <strong id="myName">—</strong>
+        <span id="myRole">成员</span>
+      </div>
+      <button id="btnTheme" class="icon-btn theme-btn" title="切换主题">🌙</button>
+      <button id="btnProfile" class="icon-btn" title="个人设置">⚙</button>
+    </div>
+
+    <div class="online-section">
+      <div class="online-head">
+        <span>在线成员</span>
+        <span id="onlineCount" class="online-count">0</span>
+      </div>
+      <div id="onlineList" class="online-list"></div>
+    </div>
+
+    <div class="topic-head">
+      <span>话题</span>
+      <button id="btnNewTopic" class="small-btn">＋ 新建</button>
+    </div>
+    <div id="topicList" class="topic-list"></div>
+
+    <div class="sidebar-foot">
+      <button id="btnAdmin" class="foot-btn hidden">用户管理</button>
+      <button id="btnLogout" class="foot-btn danger">退出登录</button>
+    </div>
+  </aside>
+
+  <main class="chat">
+    <header class="chat-head">
+      <div class="chat-title">
+        <h2 id="topicTitle">选择一个话题</h2>
+        <p id="topicDesc">从左侧选择话题，或创建一个新话题开始讨论</p>
+        <div id="topicViewers" class="topic-viewers hidden">
+          <span class="tv-label">本话题</span>
+          <div id="topicViewerList" class="tv-list"></div>
+        </div>
+      </div>
+      <div class="chat-actions">
+        <button id="btnDeleteTopic" class="ghost hidden">删除话题</button>
+      </div>
+    </header>
+
+    <div id="messages" class="messages">
+      <div class="empty-state">
+        <div class="empty-icon">💬</div>
+        <p>暂无消息</p>
+      </div>
+    </div>
+
+    <footer class="composer disabled" id="composer">
+      <div id="composerQuoteBar" class="composer-quote-bar hidden"></div>
+      <div class="composer-tools">
+        <button id="btnEmoji" class="tool-btn" title="表情">😊</button>
+        <button id="btnMention" class="tool-btn" title="提及成员">@</button>
+        <button id="btnImage" class="tool-btn" title="发送图片">🖼️</button>
+        <input id="imageInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden />
+      </div>
+      <textarea id="composerInput" rows="1" placeholder="说点什么…（输入 @ 提及成员，Enter 发送）"></textarea>
+      <button id="btnSend" class="send-btn">发送</button>
+      <div id="mentionPanel" class="mention-panel hidden"></div>
+      <div id="emojiPanel" class="emoji-panel hidden"></div>
+    </footer>
+  </main>
+</div>
+
+<div id="modalRoot"></div>
+<div id="lightbox" class="lightbox hidden"><img id="lightboxImg" alt="图片预览" /></div>
+<div id="toastRoot" class="toast-root"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

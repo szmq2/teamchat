@@ -1,0 +1,874 @@
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const { URL } = require('url');
+
+// 平台通过 PORT 环境变量注入端口；默认值与部署执行配置的 runtime.port 保持一致（8000），
+// 避免平台未注入 PORT 时监听端口与健康探测端口不匹配导致启动超时
+const PORT = Number(process.env.PORT) || 9527;
+const HOST = '0.0.0.0';
+
+// 数据目录：优先 CHAT_DATA_DIR，其次 TMPDIR，然后系统临时目录，最后 /tmp；
+// 逐个尝试直到可写，避免某个候选（如被平台设为不可写的 /data）导致启动失败
+function resolveDataDir() {
+  const raw = [];
+  if (process.env.CHAT_DATA_DIR) raw.push(process.env.CHAT_DATA_DIR);
+  if (process.env.TMPDIR) raw.push(path.join(process.env.TMPDIR, 'team-chat-data'));
+  // raw.push(path.join(os.tmpdir(), 'team-chat-data'));
+  // raw.push(path.join('/tmp', 'team-chat-data'));
+  raw.push(path.join('/data', 'team-chat-data'));
+
+  // 去重（TMPDIR 可能就是 /data 或 os.tmpdir()）
+  const candidates = [...new Set(raw.map((d) => path.resolve(d)))];
+
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(path.join(dir, 'uploads'), { recursive: true });
+      fs.accessSync(path.join(dir, 'uploads'), fs.constants.W_OK);
+      return dir;
+    } catch (err) {
+      console.error('[data] 目录不可用:', dir, err.code);
+    }
+  }
+  throw new Error('无法创建可写数据目录，请设置 CHAT_DATA_DIR');
+}
+
+const DATA_DIR = resolveDataDir();
+const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+const DB_FILE = path.join(DATA_DIR, 'db.json');
+const PUBLIC_DIR = path.resolve(__dirname, 'public');
+
+const SESSION_TTL = 7 * 24 * 3600 * 1000;
+const MAX_BODY = 14 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+
+const AVATAR_COLORS = ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#14b8a6', '#ec4899'];
+
+let db = { users: [], topics: [], messages: [], files: [], reads: {}, mentionSeen: {}, seq: 0 };
+const sessions = new Map();
+
+/* ---------------- 持久化 ---------------- */
+
+function loadDb() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+    db = {
+      users: Array.isArray(parsed.users) ? parsed.users : [],
+      topics: Array.isArray(parsed.topics) ? parsed.topics : [],
+      messages: Array.isArray(parsed.messages) ? parsed.messages : [],
+      files: Array.isArray(parsed.files) ? parsed.files : [],
+      reads: parsed.reads && typeof parsed.reads === 'object' ? parsed.reads : {},
+      mentionSeen: parsed.mentionSeen && typeof parsed.mentionSeen === 'object' ? parsed.mentionSeen : {},
+      seq: Number(parsed.seq) || 0
+    };
+  } catch (err) {
+    if (err.code !== 'ENOENT') console.error('[db] 读取失败:', err.message);
+  }
+}
+
+let saveTimer = null;
+function persist() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    saveNow();
+  }, 200);
+}
+
+function saveNow() {
+  try {
+    const tmp = DB_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(db));
+    fs.renameSync(tmp, DB_FILE);
+  } catch (err) {
+    console.error('[db] 写入失败:', err.message);
+  }
+}
+
+/* ---------------- 用户与鉴权 ---------------- */
+
+function hashPassword(password, salt) {
+  return crypto.scryptSync(password, salt, 32).toString('hex');
+}
+
+function createUser({ username, displayName, password, role }) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const user = {
+    id: crypto.randomUUID(),
+    username,
+    displayName: displayName || username,
+    salt,
+    passwordHash: hashPassword(password, salt),
+    role: role === 'admin' ? 'admin' : 'member',
+    avatarColor: AVATAR_COLORS[db.users.length % AVATAR_COLORS.length],
+    createdAt: Date.now()
+  };
+  db.users.push(user);
+  return user;
+}
+
+function checkPassword(user, password) {
+  const candidate = Buffer.from(hashPassword(password, user.salt), 'hex');
+  const expected = Buffer.from(user.passwordHash, 'hex');
+  return candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
+}
+
+function publicUser(user) {
+  if (!user) return null;
+  return {
+    id: user.id,
+    username: user.username,
+    displayName: user.displayName,
+    role: user.role,
+    avatarColor: user.avatarColor,
+    avatarId: user.avatarId || null,
+    createdAt: user.createdAt
+  };
+}
+
+function parseCookies(header) {
+  const out = {};
+  String(header || '').split(';').forEach((part) => {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  });
+  return out;
+}
+
+function getToken(req) {
+  const header = req.headers.authorization || '';
+  if (header.startsWith('Bearer ')) return header.slice(7).trim();
+  return parseCookies(req.headers.cookie).tc_token || '';
+}
+
+function currentSession(req) {
+  const token = getToken(req);
+  if (!token) return null;
+  const session = sessions.get(token);
+  if (!session) return null;
+  if (Date.now() - session.lastSeen > SESSION_TTL) {
+    sessions.delete(token);
+    return null;
+  }
+  return session;
+}
+
+function currentUser(req) {
+  const session = currentSession(req);
+  if (!session) return null;
+  session.lastSeen = Date.now();
+  return db.users.find((u) => u.id === session.userId) || null;
+}
+
+/* ---------------- 在线状态 ---------------- */
+
+// 容忍后台标签页被浏览器节流（约 1 分钟一次），窗口设为 2 分钟
+const ONLINE_WINDOW = 120 * 1000;
+
+function markTopicActive(req, topicId) {
+  const session = currentSession(req);
+  if (!session) return;
+  session.topicId = topicId;
+  session.topicAt = Date.now();
+}
+
+function presenceSnapshot() {
+  const now = Date.now();
+  const online = new Map();
+  const topicUsers = new Map();
+  for (const session of sessions.values()) {
+    if (now - session.lastSeen > ONLINE_WINDOW) continue;
+    const user = db.users.find((u) => u.id === session.userId);
+    if (!user) continue;
+    online.set(user.id, user);
+    if (session.topicId && now - (session.topicAt || 0) <= ONLINE_WINDOW) {
+      if (!topicUsers.has(session.topicId)) topicUsers.set(session.topicId, new Set());
+      topicUsers.get(session.topicId).add(user.id);
+    }
+  }
+  const topics = {};
+  for (const [topicId, ids] of topicUsers) topics[topicId] = [...ids];
+  return {
+    users: [...online.values()].map((u) => ({
+      id: u.id,
+      displayName: u.displayName,
+      avatarColor: u.avatarColor,
+      avatarId: u.avatarId || null
+    })),
+    topics,
+    windowMs: ONLINE_WINDOW
+  };
+}
+
+/* ---------------- 数据整理 ---------------- */
+
+function authorSnapshot(user) {
+  return {
+    id: user.id,
+    displayName: user.displayName,
+    avatarColor: user.avatarColor,
+    avatarId: user.avatarId || null
+  };
+}
+
+function publicMessage(m) {
+  return {
+    id: m.id,
+    seq: m.seq,
+    topicId: m.topicId,
+    type: m.type,
+    content: m.content || '',
+    imageId: m.imageId || null,
+    mentions: Array.isArray(m.mentions) ? m.mentions : [],
+    replyTo: m.replyTo || null,
+    createdAt: m.createdAt,
+    author: m.author
+  };
+}
+
+// 引用预览：只一层，不递归
+function quotePreviewOf(m) {
+  if (!m) return null;
+  return {
+    id: m.id,
+    authorName: m.author ? m.author.displayName : '未知用户',
+    type: m.type,
+    text: m.type === 'image' ? (m.content ? '[图片] ' + m.content : '[图片]') : String(m.content || '').slice(0, 200)
+  };
+}
+
+function previewOf(m) {
+  if (!m) return null;
+  return {
+    seq: m.seq,
+    type: m.type,
+    text: m.type === 'image' ? (m.content ? '[图片] ' + m.content : '[图片]') : m.content,
+    authorName: m.author ? m.author.displayName : '',
+    createdAt: m.createdAt
+  };
+}
+
+function topicReads(topicId) {
+  if (!db.reads[topicId] || typeof db.reads[topicId] !== 'object') db.reads[topicId] = {};
+  return db.reads[topicId];
+}
+
+function memberList() {
+  return db.users.map((u) => ({
+    id: u.id,
+    displayName: u.displayName,
+    avatarColor: u.avatarColor,
+    avatarId: u.avatarId || null
+  }));
+}
+
+function mentionCounts(userId) {
+  const counts = {};
+  for (const m of db.messages) {
+    if (!Array.isArray(m.mentions) || !m.mentions.includes(userId)) continue;
+    if (m.author && m.author.id === userId) continue;
+    const seen = (db.mentionSeen[m.topicId] && db.mentionSeen[m.topicId][userId]) || 0;
+    if (m.seq > seen) counts[m.topicId] = (counts[m.topicId] || 0) + 1;
+  }
+  return counts;
+}
+
+function markMentionsSeen(topicId, userId, seq) {
+  if (!db.mentionSeen[topicId]) db.mentionSeen[topicId] = {};
+  if (seq > (db.mentionSeen[topicId][userId] || 0)) db.mentionSeen[topicId][userId] = seq;
+}
+
+function topicSummary(topic) {
+  let last = null;
+  let count = 0;
+  for (let i = db.messages.length - 1; i >= 0; i -= 1) {
+    const m = db.messages[i];
+    if (m.topicId !== topic.id) continue;
+    if (!last) last = m;
+    count += 1;
+  }
+  return {
+    id: topic.id,
+    name: topic.name,
+    description: topic.description || '',
+    createdBy: topic.createdBy,
+    createdAt: topic.createdAt,
+    updatedAt: topic.updatedAt,
+    messageCount: count,
+    lastMessage: previewOf(last)
+  };
+}
+
+/* ---------------- HTTP 工具 ---------------- */
+
+function sendJson(res, status, payload) {
+  const body = Buffer.from(JSON.stringify(payload));
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': body.length,
+    'Cache-Control': 'no-store'
+  });
+  res.end(body);
+}
+
+function readBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(Object.assign(new Error('payload_too_large'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJson(req, maxBytes) {
+  const buf = await readBody(req, maxBytes || MAX_BODY);
+  if (!buf.length) return {};
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch (err) {
+    throw Object.assign(new Error('JSON 格式错误'), { status: 400 });
+  }
+}
+
+function fail(res, status, code, message) {
+  sendJson(res, status, { error: code, message });
+}
+
+/* ---------------- 静态资源 ---------------- */
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8'
+};
+
+function serveStatic(req, res, pathname) {
+  let rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  const filePath = path.join(PUBLIC_DIR, rel);
+  if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) {
+    return fail(res, 403, 'forbidden', '无权访问');
+  }
+  fs.stat(filePath, (err, stat) => {
+    if (err || !stat.isFile()) {
+      if (!path.extname(rel) && rel !== 'index.html') return serveStatic(req, res, '/');
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Not Found');
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    const headers = {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Content-Length': stat.size,
+      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300'
+    };
+    res.writeHead(200, headers);
+    if (req.method === 'HEAD') return res.end();
+    fs.createReadStream(filePath).pipe(res);
+  });
+}
+
+/* ---------------- 图片 ---------------- */
+
+function saveImage({ name, mime, data }) {
+  const match = /^data:([^;]+);base64,(.*)$/s.exec(String(data || ''));
+  let contentType = mime;
+  let base64 = data;
+  if (match) {
+    contentType = match[1];
+    base64 = match[2];
+  }
+  const allowed = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+  if (!allowed.includes(contentType)) {
+    throw Object.assign(new Error('仅支持 PNG / JPEG / GIF / WEBP 图片'), { status: 400 });
+  }
+  let buffer;
+  try {
+    buffer = Buffer.from(String(base64 || ''), 'base64');
+  } catch (err) {
+    throw Object.assign(new Error('图片数据无效'), { status: 400 });
+  }
+  if (!buffer.length) throw Object.assign(new Error('图片数据为空'), { status: 400 });
+  if (buffer.length > MAX_IMAGE_BYTES) throw Object.assign(new Error('图片过大（上限 6MB）'), { status: 413 });
+
+  const id = crypto.randomUUID();
+  const filePath = path.join(UPLOAD_DIR, id);
+  fs.writeFileSync(filePath, buffer);
+  const record = {
+    id,
+    name: String(name || '图片').slice(0, 120),
+    mime: contentType,
+    size: buffer.length,
+    createdAt: Date.now()
+  };
+  db.files.push(record);
+  return record;
+}
+
+function removeFile(id) {
+  if (!id) return;
+  const index = db.files.findIndex((f) => f.id === id);
+  if (index !== -1) db.files.splice(index, 1);
+  fs.promises.unlink(path.join(UPLOAD_DIR, id)).catch(() => {});
+}
+
+/* ---------------- API ---------------- */
+
+async function handleApi(req, res, url, pathname) {
+  const method = req.method;
+  const p = pathname;
+
+  if (p === '/api/health' && method === 'GET') {
+    return sendJson(res, 200, { ok: true, time: Date.now() });
+  }
+
+  /* ----- 登录相关 ----- */
+
+  if (p === '/api/auth/login' && method === 'POST') {
+    const body = await readJson(req, 64 * 1024);
+    const username = String(body.username || '').trim();
+    const password = String(body.password || '');
+    const user = db.users.find((u) => u.username.toLowerCase() === username.toLowerCase());
+    if (!user || !checkPassword(user, password)) {
+      return fail(res, 401, 'invalid_credentials', '用户名或密码错误');
+    }
+    const token = crypto.randomBytes(24).toString('hex');
+    sessions.set(token, { userId: user.id, lastSeen: Date.now() });
+    res.setHeader('Set-Cookie', `tc_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`);
+    return sendJson(res, 200, { user: publicUser(user) });
+  }
+
+  if (p === '/api/auth/logout' && method === 'POST') {
+    sessions.delete(getToken(req));
+    res.setHeader('Set-Cookie', 'tc_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+    return sendJson(res, 200, { ok: true });
+  }
+
+  const me = currentUser(req);
+
+  if (p === '/api/presence' && method === 'GET') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    return sendJson(res, 200, presenceSnapshot());
+  }
+
+  if (p === '/api/presence/topic' && method === 'DELETE') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    const session = currentSession(req);
+    if (session) {
+      session.topicId = null;
+      session.topicAt = 0;
+    }
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (p === '/api/auth/me' && method === 'GET') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    return sendJson(res, 200, { user: publicUser(me) });
+  }
+
+  if (p === '/api/auth/me' && method === 'PATCH') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    const body = await readJson(req, 64 * 1024);
+    if (body.displayName !== undefined) {
+      const name = String(body.displayName).trim();
+      if (!name || name.length > 32) return fail(res, 400, 'invalid_name', '昵称需为 1-32 个字符');
+      me.displayName = name;
+    }
+    if (body.newPassword) {
+      if (!checkPassword(me, String(body.oldPassword || ''))) {
+        return fail(res, 400, 'invalid_password', '原密码错误');
+      }
+      if (String(body.newPassword).length < 6) {
+        return fail(res, 400, 'invalid_password', '新密码至少 6 位');
+      }
+      me.salt = crypto.randomBytes(16).toString('hex');
+      me.passwordHash = hashPassword(String(body.newPassword), me.salt);
+    }
+    persist();
+    return sendJson(res, 200, { user: publicUser(me) });
+  }
+
+  if (p === '/api/auth/avatar' && method === 'POST') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    const body = await readJson(req);
+    if (!body.image || !body.image.data) return fail(res, 400, 'invalid_image', '缺少图片数据');
+    let file;
+    try {
+      file = saveImage(body.image);
+    } catch (err) {
+      return fail(res, err.status || 400, 'invalid_image', err.message);
+    }
+    const previous = me.avatarId;
+    me.avatarId = file.id;
+    persist();
+    removeFile(previous);
+    return sendJson(res, 200, { user: publicUser(me) });
+  }
+
+  if (p === '/api/auth/avatar' && method === 'DELETE') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    const previous = me.avatarId;
+    me.avatarId = null;
+    persist();
+    removeFile(previous);
+    return sendJson(res, 200, { user: publicUser(me) });
+  }
+
+  if (p === '/api/topics' && method === 'GET') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    const topics = db.topics.slice().sort((a, b) => b.updatedAt - a.updatedAt).map(topicSummary);
+    return sendJson(res, 200, { topics, mentions: mentionCounts(me.id) });
+  }
+
+  if (p === '/api/topics' && method === 'POST') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    const body = await readJson(req, 64 * 1024);
+    const name = String(body.name || '').trim();
+    const description = String(body.description || '').trim();
+    if (!name || name.length > 40) return fail(res, 400, 'invalid_name', '话题名称需为 1-40 个字符');
+    if (description.length > 200) return fail(res, 400, 'invalid_description', '话题描述过长');
+    const now = Date.now();
+    const topic = {
+      id: crypto.randomUUID(),
+      name,
+      description,
+      createdBy: me.id,
+      createdAt: now,
+      updatedAt: now
+    };
+    db.topics.push(topic);
+    persist();
+    return sendJson(res, 200, { topic: topicSummary(topic) });
+  }
+
+  const readMatch = /^\/api\/topics\/([^/]+)\/read$/.exec(p);
+  if (readMatch && method === 'POST') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    const topic = db.topics.find((t) => t.id === readMatch[1]);
+    if (!topic) return fail(res, 404, 'topic_not_found', '话题不存在');
+    const body = await readJson(req, 64 * 1024);
+    const seq = Math.max(Math.min(Number(body.seq) || 0, db.seq), 0);
+    const reads = topicReads(topic.id);
+    if (seq > (reads[me.id] || 0)) {
+      reads[me.id] = seq;
+      markMentionsSeen(topic.id, me.id, seq);
+      persist();
+    }
+    return sendJson(res, 200, { reads });
+  }
+
+  const topicMatch = /^\/api\/topics\/([^/]+)(\/messages)?$/.exec(p);
+
+  if (topicMatch) {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    const topic = db.topics.find((t) => t.id === topicMatch[1]);
+    if (!topic) return fail(res, 404, 'topic_not_found', '话题不存在');
+
+    if (!topicMatch[2] && method === 'PATCH') {
+      if (topic.createdBy !== me.id && me.role !== 'admin') {
+        return fail(res, 403, 'forbidden', '只有话题创建者或管理员可以修改话题');
+      }
+      const body = await readJson(req, 64 * 1024);
+      if (body.name !== undefined) {
+        const name = String(body.name).trim();
+        if (!name || name.length > 40) return fail(res, 400, 'invalid_name', '话题名称需为 1-40 个字符');
+        topic.name = name;
+      }
+      if (body.description !== undefined) {
+        topic.description = String(body.description).trim().slice(0, 200);
+      }
+      topic.updatedAt = Date.now();
+      persist();
+      return sendJson(res, 200, { topic: topicSummary(topic) });
+    }
+
+    if (!topicMatch[2] && method === 'DELETE') {
+      if (topic.createdBy !== me.id && me.role !== 'admin') {
+        return fail(res, 403, 'forbidden', '只有话题创建者或管理员可以删除话题');
+      }
+      db.topics = db.topics.filter((t) => t.id !== topic.id);
+      db.messages = db.messages.filter((m) => m.topicId !== topic.id);
+      delete db.reads[topic.id];
+      persist();
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (topicMatch[2] && method === 'GET') {
+      const after = Number(url.searchParams.get('after')) || 0;
+      const limit = Math.min(Number(url.searchParams.get('limit')) || 200, 500);
+      markTopicActive(req, topic.id);
+      const list = db.messages
+        .filter((m) => m.topicId === topic.id && m.seq > after)
+        .sort((a, b) => a.seq - b.seq)
+        .slice(0, limit)
+        .map(publicMessage);
+      return sendJson(res, 200, {
+        topic: topicSummary(topic),
+        messages: list,
+        reads: topicReads(topic.id),
+        members: memberList(),
+        serverTime: Date.now()
+      });
+    }
+
+    if (topicMatch[2] && method === 'POST') {
+      const body = await readJson(req);
+      const type = body.type === 'image' ? 'image' : 'text';
+      const content = String(body.content || '').trim();
+      let imageId = null;
+
+      if (type === 'text') {
+        if (!content) return fail(res, 400, 'empty_message', '消息内容不能为空');
+        if (content.length > 4000) return fail(res, 400, 'too_long', '消息过长（上限 4000 字）');
+      } else {
+        if (!body.image || !body.image.data) return fail(res, 400, 'invalid_image', '缺少图片数据');
+        if (content.length > 500) return fail(res, 400, 'too_long', '图片说明过长');
+        try {
+          const file = saveImage(body.image);
+          imageId = file.id;
+        } catch (err) {
+          return fail(res, err.status || 400, 'invalid_image', err.message);
+        }
+      }
+
+      const wantedMentions = Array.isArray(body.mentions) ? body.mentions : [];
+      const mentions = [...new Set(wantedMentions.filter((id) => typeof id === 'string'))]
+        .filter((id) => db.users.some((u) => u.id === id));
+
+      // 引用：只一层，不递归
+      let replyTo = null;
+      const replyToId = body.replyToId ? String(body.replyToId) : null;
+      if (replyToId) {
+        const target = db.messages.find((m) => m.id === replyToId && m.topicId === topic.id);
+        if (target) replyTo = quotePreviewOf(target);
+      }
+
+      db.seq += 1;
+      const message = {
+        id: crypto.randomUUID(),
+        seq: db.seq,
+        topicId: topic.id,
+        type,
+        content,
+        imageId,
+        mentions,
+        replyTo,
+        createdAt: Date.now(),
+        author: authorSnapshot(me)
+      };
+      db.messages.push(message);
+      topic.updatedAt = message.createdAt;
+      persist();
+      return sendJson(res, 200, { message: publicMessage(message) });
+    }
+  }
+
+  const fileMatch = /^\/api\/files\/([^/]+)$/.exec(p);
+  if (fileMatch && method === 'GET') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    const file = db.files.find((f) => f.id === fileMatch[1]);
+    if (!file) return fail(res, 404, 'file_not_found', '文件不存在');
+    const filePath = path.join(UPLOAD_DIR, file.id);
+    fs.stat(filePath, (err, stat) => {
+      if (err) return fail(res, 404, 'file_not_found', '文件不存在');
+      res.writeHead(200, {
+        'Content-Type': file.mime,
+        'Content-Length': stat.size,
+        'Cache-Control': 'private, max-age=86400'
+      });
+      fs.createReadStream(filePath).pipe(res);
+    });
+    return;
+  }
+
+  const messageMatch = /^\/api\/messages\/([^/]+)$/.exec(p);
+  if (messageMatch && method === 'DELETE') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    const message = db.messages.find((m) => m.id === messageMatch[1]);
+    if (!message) return fail(res, 404, 'message_not_found', '消息不存在');
+    if (message.author.id !== me.id && me.role !== 'admin') {
+      return fail(res, 403, 'forbidden', '只能删除自己的消息');
+    }
+    db.messages = db.messages.filter((m) => m.id !== message.id);
+    persist();
+    return sendJson(res, 200, { ok: true });
+  }
+
+  /* ----- 后台用户管理 ----- */
+
+  if (p === '/api/admin/users' && method === 'GET') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    if (me.role !== 'admin') return fail(res, 403, 'forbidden', '无管理员权限');
+    return sendJson(res, 200, {
+      users: db.users.map(publicUser),
+      stats: {
+        users: db.users.length,
+        topics: db.topics.length,
+        messages: db.messages.length
+      }
+    });
+  }
+
+  if (p === '/api/admin/users' && method === 'POST') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    if (me.role !== 'admin') return fail(res, 403, 'forbidden', '无管理员权限');
+    const body = await readJson(req, 64 * 1024);
+    const username = String(body.username || '').trim();
+    const displayName = String(body.displayName || '').trim() || username;
+    const password = String(body.password || '');
+    const role = body.role === 'admin' ? 'admin' : 'member';
+    if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
+      return fail(res, 400, 'invalid_username', '账号需为 3-32 位字母、数字、下划线、点或短横线');
+    }
+    if (!displayName || displayName.length > 32) {
+      return fail(res, 400, 'invalid_name', '昵称需为 1-32 个字符');
+    }
+    if (password.length < 6) return fail(res, 400, 'invalid_password', '密码至少 6 位');
+    if (db.users.some((u) => u.username.toLowerCase() === username.toLowerCase())) {
+      return fail(res, 409, 'username_exists', '该账号已存在');
+    }
+    const user = createUser({ username, displayName, password, role });
+    persist();
+    return sendJson(res, 200, { user: publicUser(user) });
+  }
+
+  const adminUserMatch = /^\/api\/admin\/users\/([^/]+)$/.exec(p);
+  if (adminUserMatch) {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    if (me.role !== 'admin') return fail(res, 403, 'forbidden', '无管理员权限');
+    const target = db.users.find((u) => u.id === adminUserMatch[1]);
+    if (!target) return fail(res, 404, 'user_not_found', '用户不存在');
+
+    if (method === 'PATCH') {
+      const body = await readJson(req, 64 * 1024);
+      if (body.displayName !== undefined) {
+        const name = String(body.displayName).trim();
+        if (!name || name.length > 32) return fail(res, 400, 'invalid_name', '昵称需为 1-32 个字符');
+        target.displayName = name;
+      }
+      if (body.password !== undefined) {
+        const password = String(body.password);
+        if (password.length < 6) return fail(res, 400, 'invalid_password', '密码至少 6 位');
+        target.salt = crypto.randomBytes(16).toString('hex');
+        target.passwordHash = hashPassword(password, target.salt);
+        for (const [token, session] of sessions) {
+          if (session.userId === target.id && target.id !== me.id) sessions.delete(token);
+        }
+      }
+      if (body.role !== undefined) {
+        if (target.id === me.id) return fail(res, 400, 'invalid_role', '不能修改自己的角色');
+        const admins = db.users.filter((u) => u.role === 'admin');
+        if (target.role === 'admin' && body.role !== 'admin' && admins.length <= 1) {
+          return fail(res, 400, 'last_admin', '至少需要保留一名管理员');
+        }
+        target.role = body.role === 'admin' ? 'admin' : 'member';
+      }
+      persist();
+      return sendJson(res, 200, { user: publicUser(target) });
+    }
+
+    if (method === 'DELETE') {
+      if (target.id === me.id) return fail(res, 400, 'cannot_delete_self', '不能删除自己');
+      const admins = db.users.filter((u) => u.role === 'admin');
+      if (target.role === 'admin' && admins.length <= 1) {
+        return fail(res, 400, 'last_admin', '至少需要保留一名管理员');
+      }
+      db.users = db.users.filter((u) => u.id !== target.id);
+      Object.keys(db.reads).forEach((topicId) => { delete db.reads[topicId][target.id]; });
+      for (const [token, session] of sessions) {
+        if (session.userId === target.id) sessions.delete(token);
+      }
+      persist();
+      return sendJson(res, 200, { ok: true });
+    }
+  }
+
+  return fail(res, 404, 'not_found', '接口不存在');
+}
+
+/* ---------------- 启动 ---------------- */
+
+function seed() {
+  if (db.users.length === 0) {
+    createUser({ username: 'admin', displayName: '管理员', password: 'admin123', role: 'admin' });
+  }
+  if (db.topics.length === 0) {
+    const now = Date.now();
+    db.topics.push({
+      id: crypto.randomUUID(),
+      name: '公共大厅',
+      description: '全员的公共聊天话题',
+      createdBy: db.users[0].id,
+      createdAt: now,
+      updatedAt: now
+    });
+  }
+  saveNow();
+}
+
+loadDb();
+seed();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [token, session] of sessions) {
+    if (now - session.lastSeen > SESSION_TTL) sessions.delete(token);
+  }
+}, 3600 * 1000).unref();
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+  let pathname;
+  try {
+    pathname = decodeURIComponent(url.pathname);
+  } catch (err) {
+    return fail(res, 400, 'bad_path', '路径无效');
+  }
+
+  if (pathname.startsWith('/api/')) {
+    handleApi(req, res, url, pathname).catch((err) => {
+      const status = err.status || 500;
+      if (status >= 500) console.error('[api]', req.method, pathname, err);
+      if (!res.headersSent) {
+        fail(res, status, err.status ? 'bad_request' : 'server_error', err.message || '服务器内部错误');
+      }
+    });
+    return;
+  }
+
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return fail(res, 405, 'method_not_allowed', '不支持的请求方法');
+  }
+  serveStatic(req, res, pathname);
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`TeamChat 服务已启动: http://${HOST}:${PORT}`);
+  console.log(`数据目录: ${DATA_DIR}`);
+});
+
+process.on('SIGTERM', () => {
+  saveNow();
+  server.close(() => process.exit(0));
+});

@@ -18,7 +18,9 @@
     }
   })();
 </script>
-<link rel="stylesheet" href="/styles.css?v=20261205d" />
+<link rel="manifest" href="/manifest.webmanifest" />
+<meta name="theme-color" content="#07c160" />
+<link rel="stylesheet" href="/styles.css?v=20261205k" />
 </head>
 <body>
 
@@ -42,7 +44,6 @@
       <button type="submit" id="loginSubmit">登 录</button>
       <p id="loginError" class="form-error hidden"></p>
     </form>
-    <p class="login-hint">默认管理员：admin / admin123（登录后请及时修改密码）</p>
   </div>
 </div>
 
@@ -63,6 +64,7 @@
         <strong id="myName">—</strong>
         <span id="myRole">成员</span>
       </div>
+      <button id="btnMute" class="icon-btn" title="消息提醒">🔔</button>
       <button id="btnTheme" class="icon-btn theme-btn" title="切换主题">🌙</button>
       <button id="btnProfile" class="icon-btn" title="个人设置">⚙</button>
     </div>
@@ -81,7 +83,10 @@
     </div>
     <div class="topic-search">
       <input id="searchInput" type="search" placeholder="搜索消息…" autocomplete="off" />
-      <button id="searchScope" class="scope-btn" title="切换搜索范围">全局</button>
+      <select id="searchScope" class="scope-select" title="搜索范围">
+        <option value="all">全部话题</option>
+        <option value="topic">当前话题</option>
+      </select>
     </div>
     <div class="topic-tabs" id="topicTabs">
       <button class="topic-tab active" data-filter="active">当前</button>
@@ -91,6 +96,7 @@
 
     <div class="sidebar-foot">
       <button id="btnAdmin" class="foot-btn hidden">用户管理</button>
+      <button id="btnExport" class="foot-btn hidden">导出记录</button>
       <button id="btnLogout" class="foot-btn danger">退出登录</button>
     </div>
   </aside>
@@ -148,6 +154,13 @@
 <div id="lightbox" class="lightbox hidden"><img id="lightboxImg" alt="图片预览" /></div>
 <div id="toastRoot" class="toast-root"></div>
 
-<script src="/app.js?v=20261205e"></script>
+<script src="/app.js?v=20261205n"></script>
+<script>
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    });
+  }
+</script>
 </body>
 </html>

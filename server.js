@@ -9,7 +9,7 @@ const { URL } = require('url');
 
 // 平台通过 PORT 环境变量注入端口；默认值与部署执行配置的 runtime.port 保持一致（8000），
 // 避免平台未注入 PORT 时监听端口与健康探测端口不匹配导致启动超时
-const PORT = Number(process.env.PORT) || 9527;
+const PORT = Number(process.env.PORT) || 8000;
 const HOST = '0.0.0.0';
 
 // 数据目录：显式设置了 CHAT_DATA_DIR 就必须可用（不可写直接报错，避免静默换目录导致读不到历史数据）；
@@ -29,8 +29,8 @@ function resolveDataDir() {
 
   const raw = [];
   if (process.env.TMPDIR) raw.push(path.join(process.env.TMPDIR, 'team-chat-data'));
-  // raw.push(path.join(os.tmpdir(), 'team-chat-data'));
-  // raw.push(path.join('/tmp', 'team-chat-data'));
+  raw.push(path.join(os.tmpdir(), 'team-chat-data'));
+  raw.push(path.join('/tmp', 'team-chat-data'));
   raw.push(path.join('/data', 'team-chat-data'));
 
   // 去重（TMPDIR 可能就是 /data 或 os.tmpdir()）
@@ -63,7 +63,7 @@ const SESSION_TTL = 7 * 24 * 3600 * 1000;
 const MAX_BODY = 14 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
-const AVATAR_COLORS = ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#14b8a6', '#ec4899'];
+const AVATAR_COLORS = ['#07c160', '#0ea5e9', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#14b8a6', '#ec4899'];
 
 let db = { users: [], topics: [], messages: [], files: [], reads: {}, mentionSeen: {}, seq: 0 };
 const sessions = new Map();
@@ -264,10 +264,11 @@ function publicMessage(m) {
     seq: m.seq,
     topicId: m.topicId,
     type: m.type,
-    content: m.content || '',
-    imageId: m.imageId || null,
+    content: m.revoked ? '' : (m.content || ''),
+    imageId: m.revoked ? null : (m.imageId || null),
     mentions: Array.isArray(m.mentions) ? m.mentions : [],
-    replyTo: m.replyTo || null,
+    replyTo: m.revoked ? null : (m.replyTo || null),
+    revoked: !!m.revoked,
     createdAt: m.createdAt,
     author: m.author
   };
@@ -326,14 +327,24 @@ function markMentionsSeen(topicId, userId, seq) {
   if (seq > (db.mentionSeen[topicId][userId] || 0)) db.mentionSeen[topicId][userId] = seq;
 }
 
-function topicSummary(topic) {
+function topicSummary(topic, me) {
   let last = null;
   let count = 0;
+  let unread = 0;
   for (let i = db.messages.length - 1; i >= 0; i -= 1) {
     const m = db.messages[i];
     if (m.topicId !== topic.id) continue;
     if (!last) last = m;
     count += 1;
+  }
+  if (me && !topic.archived) {
+    const readSeq = db.reads[topic.id] ? (db.reads[topic.id][me.id] || 0) : 0;
+    for (let i = db.messages.length - 1; i >= 0; i -= 1) {
+      const m = db.messages[i];
+      if (m.topicId !== topic.id) continue;
+      if (m.seq <= readSeq) break;
+      if (!m.author || m.author.id !== me.id) unread += 1;
+    }
   }
   const creator = db.users.find((u) => u.id === topic.createdBy);
   return {
@@ -345,7 +356,7 @@ function topicSummary(topic) {
       ? {
           id: creator.id,
           displayName: creator.displayName,
-          avatarColor: creator.avatarColor || '#6366f1',
+          avatarColor: creator.avatarColor || '#07c160',
           avatarId: creator.avatarId || null
         }
       : null,
@@ -353,6 +364,7 @@ function topicSummary(topic) {
     createdAt: topic.createdAt,
     updatedAt: topic.updatedAt,
     messageCount: count,
+    unread,
     lastMessage: previewOf(last)
   };
 }
@@ -416,6 +428,7 @@ const MIME = {
   '.webp': 'image/webp',
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8'
 };
 
@@ -627,7 +640,7 @@ async function handleApi(req, res, url, pathname) {
 
   if (p === '/api/topics' && method === 'GET') {
     if (!me) return fail(res, 401, 'unauthorized', '未登录');
-    const topics = db.topics.slice().sort((a, b) => b.updatedAt - a.updatedAt).map(topicSummary);
+    const topics = db.topics.slice().sort((a, b) => b.updatedAt - a.updatedAt).map((t) => topicSummary(t, me));
     return sendJson(res, 200, { topics, mentions: mentionCounts(me.id) });
   }
 
@@ -813,6 +826,49 @@ async function handleApi(req, res, url, pathname) {
     return;
   }
 
+  // 撤回消息：作者本人在 2 分钟内，或管理员随时
+  const revokeMatch = /^\/api\/messages\/([^/]+)\/revoke$/.exec(p);
+  if (revokeMatch && method === 'POST') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    const msg = db.messages.find((m) => m.id === revokeMatch[1]);
+    if (!msg) return fail(res, 404, 'message_not_found', '消息不存在');
+    const msgTopic = db.topics.find((t) => t.id === msg.topicId);
+    if (msgTopic && msgTopic.archived) return fail(res, 409, 'topic_archived', '话题已归档，仅可查看');
+    const authorId = msg.author ? msg.author.id : null;
+    const isAdmin = me.role === 'admin';
+    if (authorId !== me.id && !isAdmin) return fail(res, 403, 'forbidden', '只能撤回自己的消息');
+    if (!isAdmin && Date.now() - msg.createdAt > 2 * 60 * 1000) {
+      return fail(res, 403, 'revoke_expired', '超过 2 分钟，无法撤回');
+    }
+    msg.revoked = true;
+    msg.revokedAt = Date.now();
+    msg.content = '';
+    msg.imageId = null;
+    msg.replyTo = null;
+    msg.mentions = [];
+    persist();
+    return sendJson(res, 200, { message: publicMessage(msg) });
+  }
+
+  // 导出聊天记录（管理员）
+  if (p === '/api/export' && method === 'GET') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    if (me.role !== 'admin') return fail(res, 403, 'forbidden', '只有管理员可以导出');
+    const payload = {
+      exportedAt: Date.now(),
+      topics: db.topics.map((t) => ({ id: t.id, name: t.name, archived: !!t.archived, createdAt: t.createdAt })),
+      messages: db.messages.map(publicMessage)
+    };
+    const body = Buffer.from(JSON.stringify(payload, null, 2));
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="teamchat-export.json"',
+      'Content-Length': body.length,
+      'Cache-Control': 'no-store'
+    });
+    return res.end(body);
+  }
+
   const messageMatch = /^\/api\/messages\/([^/]+)$/.exec(p);
   if (messageMatch && method === 'DELETE') {
     if (!me) return fail(res, 401, 'unauthorized', '未登录');
@@ -822,8 +878,8 @@ async function handleApi(req, res, url, pathname) {
     if (msgTopic && msgTopic.archived) {
       return fail(res, 409, 'topic_archived', '话题已归档，仅可查看');
     }
-    if (message.author.id !== me.id && me.role !== 'admin') {
-      return fail(res, 403, 'forbidden', '只能删除自己的消息');
+    if (me.role !== 'admin') {
+      return fail(res, 403, 'forbidden', '只有管理员可以删除消息，普通成员请使用撤回');
     }
     db.messages = db.messages.filter((m) => m.id !== message.id);
     persist();

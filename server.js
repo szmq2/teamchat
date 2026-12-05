@@ -147,6 +147,11 @@ function createUser({ username, displayName, password, role }) {
     salt,
     passwordHash: hashPassword(password, salt),
     role: role === 'admin' ? 'admin' : 'member',
+    signature: '',
+    jobTitle: '',
+    phone: '',
+    email: '',
+    lastLoginAt: null,
     avatarColor: AVATAR_COLORS[db.users.length % AVATAR_COLORS.length],
     createdAt: Date.now()
   };
@@ -167,9 +172,14 @@ function publicUser(user) {
     username: user.username,
     displayName: user.displayName,
     role: user.role,
+    signature: user.signature || '',
+    jobTitle: user.jobTitle || '',
+    phone: user.phone || '',
+    email: user.email || '',
     avatarColor: user.avatarColor,
     avatarId: user.avatarId || null,
-    createdAt: user.createdAt
+    createdAt: user.createdAt,
+    lastLoginAt: user.lastLoginAt || null
   };
 }
 
@@ -522,6 +532,7 @@ async function handleApi(req, res, url, pathname) {
       return fail(res, 401, 'invalid_credentials', '用户名或密码错误');
     }
     const token = crypto.randomBytes(24).toString('hex');
+    user.lastLoginAt = Date.now();
     sessions.set(token, { userId: user.id, lastSeen: Date.now() });
     saveNow();
     res.setHeader('Set-Cookie', `tc_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`);
@@ -557,6 +568,29 @@ async function handleApi(req, res, url, pathname) {
     return sendJson(res, 200, { user: publicUser(me) });
   }
 
+  // 用户名片：资料 + 消息统计
+  const cardMatch = /^\/api\/users\/([^/]+)\/card$/.exec(p);
+  if (cardMatch && method === 'GET') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    const target = db.users.find((u) => u.id === cardMatch[1]);
+    if (!target) return fail(res, 404, 'user_not_found', '用户不存在');
+    let totalMessages = 0;
+    let todayMessages = 0;
+    const dayStart = new Date();
+    dayStart.setHours(0, 0, 0, 0);
+    const todayTs = dayStart.getTime();
+    for (const m of db.messages) {
+      if (m.revoked) continue;
+      if (!m.author || m.author.id !== target.id) continue;
+      totalMessages += 1;
+      if (m.createdAt >= todayTs) todayMessages += 1;
+    }
+    return sendJson(res, 200, {
+      user: publicUser(target),
+      stats: { totalMessages, todayMessages }
+    });
+  }
+
   if (p === '/api/auth/me' && method === 'PATCH') {
     if (!me) return fail(res, 401, 'unauthorized', '未登录');
     const body = await readJson(req, 64 * 1024);
@@ -564,6 +598,18 @@ async function handleApi(req, res, url, pathname) {
       const name = String(body.displayName).trim();
       if (!name || name.length > 32) return fail(res, 400, 'invalid_name', '昵称需为 1-32 个字符');
       me.displayName = name;
+    }
+    if (body.signature !== undefined) {
+      me.signature = String(body.signature).trim().slice(0, 60);
+    }
+    if (body.jobTitle !== undefined) {
+      me.jobTitle = String(body.jobTitle).trim().slice(0, 30);
+    }
+    if (body.phone !== undefined) {
+      me.phone = String(body.phone).trim().slice(0, 30);
+    }
+    if (body.email !== undefined) {
+      me.email = String(body.email).trim().slice(0, 60);
     }
     if (body.newPassword) {
       if (!checkPassword(me, String(body.oldPassword || ''))) {
@@ -603,6 +649,46 @@ async function handleApi(req, res, url, pathname) {
     persist();
     removeFile(previous);
     return sendJson(res, 200, { user: publicUser(me) });
+  }
+
+  // 话题详情：创建者 + 参与者发言数
+  const topicStatMatch = /^\/api\/topics\/([^/]+)\/stats$/.exec(p);
+  if (topicStatMatch && method === 'GET') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    const topic = db.topics.find((t) => t.id === topicStatMatch[1]);
+    if (!topic) return fail(res, 404, 'topic_not_found', '话题不存在');
+    const counts = new Map();
+    let totalMessages = 0;
+    for (const m of db.messages) {
+      if (m.topicId !== topic.id || !m.author) continue;
+      totalMessages += 1;
+      counts.set(m.author.id, (counts.get(m.author.id) || 0) + 1);
+    }
+    const participants = [];
+    for (const [userId, count] of counts.entries()) {
+      const u = db.users.find((x) => x.id === userId);
+      participants.push({
+        id: userId,
+        displayName: u ? u.displayName : '未知用户',
+        avatarColor: u ? (u.avatarColor || '#07c160') : '#94a3b8',
+        avatarId: u ? (u.avatarId || null) : null,
+        count
+      });
+    }
+    participants.sort((a, b) => b.count - a.count);
+    const creator = db.users.find((u) => u.id === topic.createdBy);
+    return sendJson(res, 200, {
+      topic: {
+        id: topic.id,
+        name: topic.name,
+        description: topic.description || '',
+        createdAt: topic.createdAt,
+        archived: !!topic.archived
+      },
+      creator: creator ? publicUser(creator) : null,
+      messageCount: totalMessages,
+      participants
+    });
   }
 
   // 消息搜索：不带 topicId 为全局搜索，包含归档话题

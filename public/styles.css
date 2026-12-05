@@ -1378,3 +1378,71 @@ input, textarea {
   background: transparent;
 }
 .emoji-recent button:hover { background: var(--hover); }
+
+/* ---------------- 话题操作 / 名片 / 话题详情 ---------------- */
+.topic-item { position: relative; }
+.topic-item .topic-info { padding-right: 20px; }
+.topic-more {
+  position: absolute;
+  right: 5px;
+  top: 14px;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--text-3);
+  font-size: 15px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.12s, background 0.12s;
+}
+.topic-item:hover .topic-more { opacity: 1; }
+.topic-more:hover { background: var(--hover); color: var(--text-2); }
+@media (hover: none) {
+  .topic-more { opacity: 1; }
+}
+
+.card-head { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+.card-avatar { width: 54px; height: 54px; font-size: 20px; }
+.card-name { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.card-name strong { font-size: 16px; }
+.card-name span { font-size: 12px; color: var(--text-3); }
+.card-sign {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.card-rows { display: flex; flex-direction: column; }
+.card-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px dashed var(--border-2);
+  font-size: 13px;
+}
+.card-row span { flex: none; color: var(--text-3); }
+.card-row b { font-weight: 500; color: var(--text); word-break: break-all; text-align: right; }
+.card-stats { display: flex; gap: 10px; margin-top: 12px; }
+.card-stats > div { flex: 1; padding: 10px; border-radius: 10px; background: var(--panel-2); text-align: center; }
+.card-stats strong { display: block; font-size: 20px; color: var(--primary); }
+.card-stats span { font-size: 11.5px; color: var(--text-3); }
+.detail-sub { margin: 14px 0 6px; font-size: 12.5px; font-weight: 600; color: var(--text-3); }
+.participant-name { flex: 1; font-size: 13px; color: var(--text-2); }
+.participant-count { font-size: 12.5px; color: var(--primary); }
+
+/* ---------------- 信息弹窗自适应高度 ---------------- */
+.info-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+@media (max-width: 760px) {
+  .modal-mask { padding: 14px; }
+  .modal { max-height: 92vh; padding: 18px; }
+}

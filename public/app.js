@@ -240,12 +240,79 @@ function showInfoDialog(title, bodyHtml) {
   const mask = document.createElement('div');
   mask.className = 'modal-mask';
   mask.innerHTML = '<div class="modal"><h3>' + esc(title) + '</h3>'
-    + '<div class="read-detail">' + bodyHtml + '</div>'
+    + '<div class="info-detail">' + bodyHtml + '</div>'
     + '<div class="modal-actions"><button class="btn primary" data-close>关闭</button></div></div>';
   document.body.appendChild(mask);
   const close = () => mask.remove();
   mask.querySelector('[data-close]').onclick = close;
   mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+}
+
+function fmtDateTime(ts) {
+  if (!ts) return '—';
+  return fmtDay(ts) + ' ' + fmtTime(ts);
+}
+
+function cardRow(label, value) {
+  return '<div class="card-row"><span>' + esc(label) + '</span><b>' + esc(value == null ? '—' : value) + '</b></div>';
+}
+
+async function showUserCard(userId) {
+  if (!userId) return;
+  closeMobileSidebar();
+  try {
+    const data = await api('/users/' + userId + '/card');
+    const u = data.user || {};
+    const stats = data.stats || { totalMessages: 0, todayMessages: 0 };
+    const roleText = u.role === 'admin' ? '管理员' : '成员';
+    const html = '<div class="card-head">'
+      + '<div class="avatar card-avatar" style="background:' + esc(u.avatarColor || '#07c160') + '">'
+      + (u.avatarId ? '<img src="/api/files/' + u.avatarId + '" alt="" />' : esc(initialOf(u.displayName)))
+      + '</div>'
+      + '<div class="card-name"><strong>' + esc(u.displayName) + '</strong>'
+      + '<span>' + esc(u.jobTitle || roleText) + '</span></div></div>'
+      + (u.signature ? '<p class="card-sign">' + esc(u.signature) + '</p>' : '')
+      + '<div class="card-rows">'
+      + cardRow('用户名', u.username)
+      + cardRow('手机', u.phone || '—')
+      + cardRow('邮箱', u.email || '—')
+      + cardRow('注册时间', fmtDateTime(u.createdAt))
+      + cardRow('上次登录', u.lastLoginAt ? fmtDateTime(u.lastLoginAt) : '—')
+      + '</div>'
+      + '<div class="card-stats">'
+      + '<div><strong>' + stats.totalMessages + '</strong><span>总消息</span></div>'
+      + '<div><strong>' + stats.todayMessages + '</strong><span>今日消息</span></div>'
+      + '</div>';
+    showInfoDialog('个人名片', html);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function showTopicDetail(topicId) {
+  if (!topicId) return;
+  closeMobileSidebar();
+  try {
+    const data = await api('/topics/' + topicId + '/stats');
+    const t = data.topic || {};
+    const creator = data.creator;
+    const list = (data.participants || []).map((p) => '<div class="read-user">'
+      + '<div class="avatar" style="background:' + esc(p.avatarColor || '#07c160') + '">'
+      + (p.avatarId ? '<img src="/api/files/' + p.avatarId + '" alt="" />' : esc(initialOf(p.displayName)))
+      + '</div><span class="participant-name">' + esc(p.displayName) + '</span>'
+      + '<b class="participant-count">' + p.count + ' 条</b></div>').join('');
+    const html = '<div class="card-rows">'
+      + cardRow('话题', '#' + (t.name || ''))
+      + cardRow('创建者', creator ? creator.displayName : '未知')
+      + cardRow('创建时间', fmtDateTime(t.createdAt))
+      + cardRow('消息总数', String(data.messageCount || 0))
+      + (t.archived ? cardRow('状态', '已归档') : '')
+      + '</div><h4 class="detail-sub">参与者（按发言数倒序）</h4>'
+      + (list || '<p class="read-empty">还没有人发言</p>');
+    showInfoDialog('话题详情', html);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
 }
 
 function showReadDetail(seq) {
@@ -408,7 +475,8 @@ function renderTopics() {
       + '<div class="topic-info"><div class="topic-row"><div class="topic-name">'
       + (pinned ? '<span class="pin-mark">📌</span>' : '') + esc(t.name) + '</div>'
       + badge
-      + '</div><div class="topic-preview">' + preview + '</div></div></div>';
+      + '</div><div class="topic-preview">' + preview + '</div></div>'
+      + '<button class="topic-more" title="话题操作">⋯</button></div>';
   }).join('');
 
   // 置顶话题排在最前
@@ -416,32 +484,15 @@ function renderTopics() {
   items.sort((a, b) => (state.pinned.includes(a.dataset.id) ? 0 : 1) - (state.pinned.includes(b.dataset.id) ? 0 : 1))
     .forEach((el) => list.appendChild(el));
   items.forEach((el) => {
-    let pressTimer = null;
-    let longPressed = false;
-    el.addEventListener('click', () => {
-      if (longPressed) { longPressed = false; return; }
-      openTopic(el.dataset.id);
-    });
-    el.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      showTopicMenu(e.clientX, e.clientY, el.dataset.id);
-    });
-    // 移动端长按打开置顶菜单
-    el.addEventListener('touchstart', (e) => {
-      const touch = e.touches[0];
-      longPressed = false;
-      pressTimer = setTimeout(() => {
-        pressTimer = null;
-        longPressed = true;
-        showTopicMenu(touch.clientX, touch.clientY, el.dataset.id);
-      }, 550);
-    }, { passive: true });
-    const cancelPress = () => {
-      if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
-    };
-    el.addEventListener('touchend', cancelPress);
-    el.addEventListener('touchmove', cancelPress);
-    el.addEventListener('touchcancel', cancelPress);
+    el.addEventListener('click', () => openTopic(el.dataset.id));
+    const more = $('.topic-more', el);
+    if (more) {
+      more.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const rect = more.getBoundingClientRect();
+        showTopicMenu(rect.left - 40, rect.bottom + 4, el.dataset.id);
+      });
+    }
   });
 }
 
@@ -455,13 +506,19 @@ function showTopicMenu(x, y, topicId) {
   menu.className = 'context-menu';
   menu.style.left = Math.min(x, window.innerWidth - 160) + 'px';
   menu.style.top = Math.min(y, window.innerHeight - 100) + 'px';
-  menu.innerHTML = '<button data-act="pin">' + (pinned ? '取消置顶' : '📌 置顶话题') + '</button>';
+  menu.innerHTML = '<button data-act="detail">ℹ 话题详情</button>'
+    + '<button data-act="pin">' + (pinned ? '取消置顶' : '📌 置顶话题') + '</button>';
   document.body.appendChild(menu);
   contextMenuEl = menu;
   menu.addEventListener('click', (e) => {
     const btn = e.target.closest('button');
     if (!btn) return hideContextMenu();
+    const act = btn.dataset.act;
     hideContextMenu();
+    if (act === 'detail') {
+      showTopicDetail(topicId);
+      return;
+    }
     state.pinned = pinned
       ? state.pinned.filter((id) => id !== topicId)
       : state.pinned.concat(topicId);
@@ -720,7 +777,7 @@ function renderPresence() {
   const users = state.presence.users || [];
   $('#onlineCount').textContent = users.length;
   $('#onlineList').innerHTML = users.length
-    ? users.map((u) => '<span class="online-user" title="' + esc(u.displayName) + '">' + avatarTag(u) + '</span>').join('')
+    ? users.map((u) => '<span class="online-user" data-user="' + esc(u.id) + '" title="' + esc(u.displayName) + '">' + avatarTag(u) + '</span>').join('')
     : '<span class="online-empty">暂无在线成员</span>';
 
   const wrap = $('#topicViewers');
@@ -739,7 +796,7 @@ function renderPresence() {
     return;
   }
   wrap.classList.remove('hidden');
-  box.innerHTML = here.map((u) => '<span class="online-user" title="' + esc(u.displayName) + '">' + avatarTag(u) + '</span>').join('')
+  box.innerHTML = here.map((u) => '<span class="online-user" data-user="' + esc(u.id) + '" title="' + esc(u.displayName) + '">' + avatarTag(u) + '</span>').join('')
     + '<span class="tv-count">' + here.length + ' 人在此话题</span>';
 }
 
@@ -1075,25 +1132,33 @@ function ensureNotifyPermission() {
   }
 }
 
-// 合成一声短提示音（最小化时同样能听到）
+// 合成两声提示音（音量大、穿透性强，最小化时同样能听到）
 function playPing() {
   const ctx = ensureAudio();
   if (!ctx) return;
-  try {
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(880, now);
-    osc.frequency.exponentialRampToValueAtTime(1320, now + 0.09);
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.exponentialRampToValueAtTime(0.2, now + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.3);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.32);
-  } catch (err) { /* ignore */ }
+  const play = () => {
+    try {
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(1046.5, now);
+      osc.frequency.setValueAtTime(1318.5, now + 0.12);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.65, now + 0.015);
+      gain.gain.setValueAtTime(0.65, now + 0.14);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.45);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.48);
+    } catch (err) { /* ignore */ }
+  };
+  if (ctx.state === 'suspended') {
+    ctx.resume().then(play).catch(() => {});
+  } else {
+    play();
+  }
 }
 
 // 系统级通知：窗口最小化或切到后台时由操作系统弹出
@@ -1140,7 +1205,7 @@ function notifyIncoming(title, body, opts) {
   const muted = isMuted();
   if (!muted && opts.sound !== false) {
     const now = Date.now();
-    if (now - lastSoundAt >= 2000) { lastSoundAt = now; playPing(); }
+    if (now - lastSoundAt >= 1200) { lastSoundAt = now; playPing(); }
   }
   if (!isWindowActive()) {
     unreadPingCount += 1;
@@ -1672,16 +1737,26 @@ function openAdminModal() {
 async function openProfile() {
   const result = await openDialog({
     title: '个人设置',
-    sub: '修改昵称或登录密码；点击左侧头像可上传 / 更换头像',
+    sub: '完善资料后，其他人点击你的头像即可看到名片',
     fields: [
       { name: 'displayName', label: '昵称', value: state.user.displayName, required: true },
+      { name: 'jobTitle', label: '职位', value: state.user.jobTitle || '', placeholder: '如：前端工程师' },
+      { name: 'signature', label: '个性签名', value: state.user.signature || '', placeholder: '一句话介绍自己' },
+      { name: 'phone', label: '手机', value: state.user.phone || '' },
+      { name: 'email', label: '邮箱', value: state.user.email || '' },
       { name: 'oldPassword', label: '原密码（修改密码时填写）', type: 'password' },
       { name: 'newPassword', label: '新密码（至少6位）', type: 'password' }
     ],
     submitText: '保存'
   });
   if (!result) return;
-  const body = { displayName: result.displayName };
+  const body = {
+    displayName: result.displayName,
+    jobTitle: result.jobTitle,
+    signature: result.signature,
+    phone: result.phone,
+    email: result.email
+  };
   if (result.newPassword) {
     body.oldPassword = result.oldPassword;
     body.newPassword = result.newPassword;
@@ -1871,7 +1946,20 @@ function bindApp() {
 
   $('#btnAdmin').onclick = openAdminModal;
   $$('.theme-btn').forEach((btn) => { btn.onclick = toggleTheme; });
-  $('#btnProfile').onclick = openProfile;
+  // 点击头像查看个人名片
+  document.addEventListener('click', (e) => {
+    const online = e.target.closest('.online-user');
+    if (online && online.dataset.user) {
+      showUserCard(online.dataset.user);
+      return;
+    }
+    const msgEl = e.target.closest('.msg');
+    if (msgEl && e.target.closest('.avatar') && msgEl.dataset.author) {
+      showUserCard(msgEl.dataset.author);
+    }
+  });
+
+  $('#btnProfile').onclick = () => { closeMobileSidebar(); openProfile(); };
 
   $('#myAvatar').addEventListener('click', () => $('#avatarInput').click());
   $('#avatarInput').addEventListener('change', (e) => {
@@ -2115,6 +2203,10 @@ function bindNotifyPrerequisites() {
   };
   document.addEventListener('pointerdown', unlock, { once: true });
   document.addEventListener('keydown', unlock, { once: true });
+  // 常驻：浏览器挂起音频上下文后，任意点击都尝试恢复，避免之后没声音
+  document.addEventListener('pointerdown', () => {
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  });
 }
 
 async function init() {

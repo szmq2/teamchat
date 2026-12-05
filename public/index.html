@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>TeamChat · 内部沟通</title>
+<title>TeamChat</title>
 <meta name="theme-color" content="#ffffff" />
 <script>
   (function () {
@@ -18,7 +18,7 @@
     }
   })();
 </script>
-<link rel="stylesheet" href="/styles.css" />
+<link rel="stylesheet" href="/styles.css?v=20261205d" />
 </head>
 <body>
 
@@ -79,6 +79,14 @@
       <span>话题</span>
       <button id="btnNewTopic" class="small-btn">＋ 新建</button>
     </div>
+    <div class="topic-search">
+      <input id="searchInput" type="search" placeholder="搜索消息…" autocomplete="off" />
+      <button id="searchScope" class="scope-btn" title="切换搜索范围">全局</button>
+    </div>
+    <div class="topic-tabs" id="topicTabs">
+      <button class="topic-tab active" data-filter="active">当前</button>
+      <button class="topic-tab" data-filter="archived">归档</button>
+    </div>
     <div id="topicList" class="topic-list"></div>
 
     <div class="sidebar-foot">
@@ -89,6 +97,7 @@
 
   <main class="chat">
     <header class="chat-head">
+      <button id="btnSidebar" class="icon-btn sidebar-toggle" title="话题列表">☰</button>
       <div class="chat-title">
         <h2 id="topicTitle">选择一个话题</h2>
         <p id="topicDesc">从左侧选择话题，或创建一个新话题开始讨论</p>
@@ -98,9 +107,13 @@
         </div>
       </div>
       <div class="chat-actions">
+        <button id="btnArchiveTopic" class="ghost hidden">归档话题</button>
         <button id="btnDeleteTopic" class="ghost hidden">删除话题</button>
       </div>
     </header>
+    <div id="sidebarBackdrop" class="sidebar-backdrop hidden"></div>
+
+    <div id="archivedBar" class="archived-bar hidden">该话题已归档，仅可查看，不能发送或修改消息</div>
 
     <div id="messages" class="messages">
       <div class="empty-state">
@@ -111,14 +124,20 @@
 
     <footer class="composer disabled" id="composer">
       <div id="composerQuoteBar" class="composer-quote-bar hidden"></div>
-      <div class="composer-tools">
-        <button id="btnEmoji" class="tool-btn" title="表情">😊</button>
-        <button id="btnMention" class="tool-btn" title="提及成员">@</button>
-        <button id="btnImage" class="tool-btn" title="发送图片">🖼️</button>
-        <input id="imageInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden />
+      <div id="pastePreviewBar" class="paste-preview-bar hidden"></div>
+      <div class="composer-main">
+        <div class="composer-tools">
+          <button id="btnEmoji" class="tool-btn" title="表情">😊</button>
+          <button id="btnImage" class="tool-btn" title="发送图片">🖼️</button>
+          <input id="imageInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden />
+        </div>
+        <textarea id="composerInput" rows="1"></textarea>
+        <button id="btnSend" class="send-btn" title="发送" aria-label="发送">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path fill="currentColor" d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z" />
+          </svg>
+        </button>
       </div>
-      <textarea id="composerInput" rows="1" placeholder="说点什么…（输入 @ 提及成员，Enter 发送）"></textarea>
-      <button id="btnSend" class="send-btn">发送</button>
       <div id="mentionPanel" class="mention-panel hidden"></div>
       <div id="emojiPanel" class="emoji-panel hidden"></div>
     </footer>
@@ -129,6 +148,6 @@
 <div id="lightbox" class="lightbox hidden"><img id="lightboxImg" alt="图片预览" /></div>
 <div id="toastRoot" class="toast-root"></div>
 
-<script src="/app.js"></script>
+<script src="/app.js?v=20261205e"></script>
 </body>
 </html>

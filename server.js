@@ -12,11 +12,22 @@ const { URL } = require('url');
 const PORT = Number(process.env.PORT) || 9527;
 const HOST = '0.0.0.0';
 
-// 数据目录：优先 CHAT_DATA_DIR，其次 TMPDIR，然后系统临时目录，最后 /tmp；
-// 逐个尝试直到可写，避免某个候选（如被平台设为不可写的 /data）导致启动失败
+// 数据目录：显式设置了 CHAT_DATA_DIR 就必须可用（不可写直接报错，避免静默换目录导致读不到历史数据）；
+// 未显式设置时才按 TMPDIR → 系统临时目录 → /tmp → /data 依次回退
 function resolveDataDir() {
+  const explicit = process.env.CHAT_DATA_DIR;
+  if (explicit) {
+    const dir = path.resolve(explicit);
+    try {
+      fs.mkdirSync(path.join(dir, 'uploads'), { recursive: true });
+      fs.accessSync(path.join(dir, 'uploads'), fs.constants.W_OK);
+    } catch (err) {
+      throw new Error(`CHAT_DATA_DIR 不可写: ${dir} (${err.code || err.message})，请修正目录权限或路径`);
+    }
+    return dir;
+  }
+
   const raw = [];
-  if (process.env.CHAT_DATA_DIR) raw.push(process.env.CHAT_DATA_DIR);
   if (process.env.TMPDIR) raw.push(path.join(process.env.TMPDIR, 'team-chat-data'));
   // raw.push(path.join(os.tmpdir(), 'team-chat-data'));
   // raw.push(path.join('/tmp', 'team-chat-data'));
@@ -42,6 +53,12 @@ const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
 
+// 启动时明确打印实际使用的数据目录与是否存在历史数据，便于排查“数据丢失”
+console.log(
+  '[data] 数据目录:', DATA_DIR,
+  fs.existsSync(DB_FILE) ? '(读取已有 db.json)' : '(无历史数据，将初始化)'
+);
+
 const SESSION_TTL = 7 * 24 * 3600 * 1000;
 const MAX_BODY = 14 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -65,6 +82,21 @@ function loadDb() {
       mentionSeen: parsed.mentionSeen && typeof parsed.mentionSeen === 'object' ? parsed.mentionSeen : {},
       seq: Number(parsed.seq) || 0
     };
+    // 恢复未过期的登录会话，避免重启后所有用户被登出
+    const now = Date.now();
+    const restored = Array.isArray(parsed.sessions) ? parsed.sessions : [];
+    for (const s of restored) {
+      if (!s || typeof s.token !== 'string' || !s.userId) continue;
+      const lastSeen = Number(s.lastSeen) || 0;
+      if (now - lastSeen > SESSION_TTL) continue;
+      sessions.set(s.token, {
+        userId: s.userId,
+        lastSeen: lastSeen || now,
+        topicId: s.topicId || null,
+        topicAt: Number(s.topicAt) || 0
+      });
+    }
+    if (sessions.size) console.log('[auth] 已恢复登录会话', sessions.size, '个');
   } catch (err) {
     if (err.code !== 'ENOENT') console.error('[db] 读取失败:', err.message);
   }
@@ -82,7 +114,18 @@ function persist() {
 function saveNow() {
   try {
     const tmp = DB_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(db));
+    // 会话一并落盘，重启后仍可识别已有 Cookie
+    const payload = {
+      ...db,
+      sessions: [...sessions.entries()].map(([token, s]) => ({
+        token,
+        userId: s.userId,
+        lastSeen: s.lastSeen,
+        topicId: s.topicId || null,
+        topicAt: s.topicAt || 0
+      }))
+    };
+    fs.writeFileSync(tmp, JSON.stringify(payload));
     fs.renameSync(tmp, DB_FILE);
   } catch (err) {
     console.error('[db] 写入失败:', err.message);
@@ -248,6 +291,7 @@ function previewOf(m) {
     type: m.type,
     text: m.type === 'image' ? (m.content ? '[图片] ' + m.content : '[图片]') : m.content,
     authorName: m.author ? m.author.displayName : '',
+    authorId: m.author ? m.author.id : null,
     createdAt: m.createdAt
   };
 }
@@ -291,11 +335,21 @@ function topicSummary(topic) {
     if (!last) last = m;
     count += 1;
   }
+  const creator = db.users.find((u) => u.id === topic.createdBy);
   return {
     id: topic.id,
     name: topic.name,
     description: topic.description || '',
     createdBy: topic.createdBy,
+    creator: creator
+      ? {
+          id: creator.id,
+          displayName: creator.displayName,
+          avatarColor: creator.avatarColor || '#6366f1',
+          avatarId: creator.avatarId || null
+        }
+      : null,
+    archived: !!topic.archived,
     createdAt: topic.createdAt,
     updatedAt: topic.updatedAt,
     messageCount: count,
@@ -381,7 +435,8 @@ function serveStatic(req, res, pathname) {
     const headers = {
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Content-Length': stat.size,
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300'
+      // 静态资源不缓存，避免更新后浏览器继续使用旧版脚本/样式
+      'Cache-Control': 'no-cache'
     };
     res.writeHead(200, headers);
     if (req.method === 'HEAD') return res.end();
@@ -455,12 +510,14 @@ async function handleApi(req, res, url, pathname) {
     }
     const token = crypto.randomBytes(24).toString('hex');
     sessions.set(token, { userId: user.id, lastSeen: Date.now() });
+    saveNow();
     res.setHeader('Set-Cookie', `tc_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`);
     return sendJson(res, 200, { user: publicUser(user) });
   }
 
   if (p === '/api/auth/logout' && method === 'POST') {
     sessions.delete(getToken(req));
+    saveNow();
     res.setHeader('Set-Cookie', 'tc_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
     return sendJson(res, 200, { ok: true });
   }
@@ -535,6 +592,39 @@ async function handleApi(req, res, url, pathname) {
     return sendJson(res, 200, { user: publicUser(me) });
   }
 
+  // 消息搜索：不带 topicId 为全局搜索，包含归档话题
+  if (p === '/api/search' && method === 'GET') {
+    if (!me) return fail(res, 401, 'unauthorized', '未登录');
+    const q = String(url.searchParams.get('q') || '').trim();
+    const topicId = String(url.searchParams.get('topicId') || '');
+    const limit = Math.min(Number(url.searchParams.get('limit')) || 50, 100);
+    if (!q) return sendJson(res, 200, { query: '', results: [] });
+    const lower = q.toLowerCase();
+    const topicMap = new Map(db.topics.map((t) => [t.id, t]));
+    const results = [];
+    for (let i = db.messages.length - 1; i >= 0 && results.length < limit; i -= 1) {
+      const m = db.messages[i];
+      if (topicId && m.topicId !== topicId) continue;
+      const text = String(m.content || '');
+      if (!text || !text.toLowerCase().includes(lower)) continue;
+      const t = topicMap.get(m.topicId);
+      if (!t) continue;
+      results.push({
+        id: m.id,
+        seq: m.seq,
+        type: m.type,
+        content: m.content,
+        createdAt: m.createdAt,
+        authorName: m.author ? m.author.displayName : '',
+        authorId: m.author ? m.author.id : null,
+        topicId: t.id,
+        topicName: t.name,
+        archived: !!t.archived
+      });
+    }
+    return sendJson(res, 200, { query: q, results });
+  }
+
   if (p === '/api/topics' && method === 'GET') {
     if (!me) return fail(res, 401, 'unauthorized', '未登录');
     const topics = db.topics.slice().sort((a, b) => b.updatedAt - a.updatedAt).map(topicSummary);
@@ -590,6 +680,20 @@ async function handleApi(req, res, url, pathname) {
         return fail(res, 403, 'forbidden', '只有话题创建者或管理员可以修改话题');
       }
       const body = await readJson(req, 64 * 1024);
+      const editing = body.name !== undefined || body.description !== undefined;
+      const willBeArchived = body.archived !== undefined ? !!body.archived : !!topic.archived;
+
+      // 归档状态下只可查看，不能修改名称/描述
+      if (willBeArchived && editing) {
+        return fail(res, 409, 'topic_archived', '话题已归档，仅可查看');
+      }
+
+      // 归档 / 取消归档
+      if (body.archived !== undefined) {
+        topic.archived = willBeArchived;
+        topic.archivedAt = willBeArchived ? Date.now() : null;
+      }
+
       if (body.name !== undefined) {
         const name = String(body.name).trim();
         if (!name || name.length > 40) return fail(res, 400, 'invalid_name', '话题名称需为 1-40 个字符');
@@ -604,8 +708,9 @@ async function handleApi(req, res, url, pathname) {
     }
 
     if (!topicMatch[2] && method === 'DELETE') {
-      if (topic.createdBy !== me.id && me.role !== 'admin') {
-        return fail(res, 403, 'forbidden', '只有话题创建者或管理员可以删除话题');
+      // 仅管理员可以删除话题
+      if (me.role !== 'admin') {
+        return fail(res, 403, 'forbidden', '只有管理员可以删除话题');
       }
       db.topics = db.topics.filter((t) => t.id !== topic.id);
       db.messages = db.messages.filter((m) => m.topicId !== topic.id);
@@ -616,13 +721,18 @@ async function handleApi(req, res, url, pathname) {
 
     if (topicMatch[2] && method === 'GET') {
       const after = Number(url.searchParams.get('after')) || 0;
+      const around = Number(url.searchParams.get('around')) || 0;
       const limit = Math.min(Number(url.searchParams.get('limit')) || 200, 500);
       markTopicActive(req, topic.id);
-      const list = db.messages
-        .filter((m) => m.topicId === topic.id && m.seq > after)
-        .sort((a, b) => a.seq - b.seq)
-        .slice(0, limit)
-        .map(publicMessage);
+      let list;
+      if (around > 0) {
+        // 定位到某条消息附近（搜索结果跳转用）
+        const half = Math.floor(limit / 2);
+        list = db.messages.filter((m) => m.topicId === topic.id && m.seq >= around - half && m.seq <= around + half);
+      } else {
+        list = db.messages.filter((m) => m.topicId === topic.id && m.seq > after).slice(0, limit);
+      }
+      list = list.sort((a, b) => a.seq - b.seq).map(publicMessage);
       return sendJson(res, 200, {
         topic: topicSummary(topic),
         messages: list,
@@ -633,6 +743,7 @@ async function handleApi(req, res, url, pathname) {
     }
 
     if (topicMatch[2] && method === 'POST') {
+      if (topic.archived) return fail(res, 403, 'topic_archived', '话题已归档，无法发送消息');
       const body = await readJson(req);
       const type = body.type === 'image' ? 'image' : 'text';
       const content = String(body.content || '').trim();
@@ -707,6 +818,10 @@ async function handleApi(req, res, url, pathname) {
     if (!me) return fail(res, 401, 'unauthorized', '未登录');
     const message = db.messages.find((m) => m.id === messageMatch[1]);
     if (!message) return fail(res, 404, 'message_not_found', '消息不存在');
+    const msgTopic = db.topics.find((t) => t.id === message.topicId);
+    if (msgTopic && msgTopic.archived) {
+      return fail(res, 409, 'topic_archived', '话题已归档，仅可查看');
+    }
     if (message.author.id !== me.id && me.role !== 'admin') {
       return fail(res, 403, 'forbidden', '只能删除自己的消息');
     }
